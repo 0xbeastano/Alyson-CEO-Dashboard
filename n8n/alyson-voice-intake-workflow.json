@@ -1,0 +1,849 @@
+{
+  "name": "Alyson AI - Voice Intake & CRM Pipeline v2",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Alyson AI — Voice Intake & CRM Pipeline v2\n\n### Quick Setup on New n8n Account:\n1. **Supabase Credentials:** Open each Supabase node (`Check Duplicate Call`, `Insert Call Log`, `Find Existing Lead`, `Update Existing Lead`, `Insert New Lead`, `Insert Followup`, `Insert Appointment`) and select your **Supabase API** credential.\n2. **Activate Workflow:** Toggle the workflow **Active** in the top-right corner.\n3. **Copy Production Webhook URL:** Open **Webhook Trigger**, copy the **Production URL**, and update your Ultravox `alyson-endcall-n8n` tool (and `N8N_WEBHOOK_URL` in Next.js `.env.local`).\n\n### Upgrades Included vs v1:\n- **Call Deduplication:** Prevents duplicate rows if Ultravox retries or triggers twice.\n- **Lead Upsert (Get + Update/Create):** Updates repeat callers by phone instead of duplicating leads.\n- **Full CRM Sync:** Populates `call_logs`, `leads`, `followups`, and `appointments` for the CEO Dashboard.\n- **Dual Source Support:** Handles both Ultravox Voice Agent calls and Website Fallback Form submissions.\n- **Fast Webhook Ack:** Responds to Ultravox immediately after logging the call so the 11s tool timeout never fires.",
+        "height": 260,
+        "width": 860,
+        "color": 4
+      },
+      "id": "f4f23890-351a-4bcf-954f-aece68ad3598",
+      "name": "Setup & Upgrade Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "alyson-assistant-log",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "none"
+      },
+      "id": "52dbff2d-348d-4dc0-8e93-493cf3d96991",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        16,
+        416
+      ],
+      "webhookId": "cbd6af79-ca46-49c8-8e2f-07f7c3ea8583"
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst raw = input.body ?? input;\nconst isWebForm = raw?.event === \"lead_created\" && raw?.data;\nconst payload = isWebForm ? raw.data : raw;\nconst cleanStr = (val, fallback = \"\") => {\n  if (val === null || val === undefined) return fallback;\n  return String(val).trim();\n};\nconst toBool = (val) => {\n  if (typeof val === \"boolean\") return val;\n  const s = cleanStr(val).toLowerCase();\n  return s === \"true\" || s === \"1\" || s === \"yes\";\n};\nconst rawPhone = cleanStr(payload.customer_phone || payload.phone);\nconst digitsOnly = rawPhone.replace(/\\D/g, \"\");\nconst rawCallId = cleanStr(payload.call_id || payload.session_id);\nconst tenMinBucket = new Date().toISOString().slice(0, 15);\nconst callId = (!rawCallId || rawCallId === \"unique_call_id\")\n  ? `${isWebForm ? \"web\" : \"call\"}_${digitsOnly || \"anon\"}_${tenMinBucket}`\n  : rawCallId;\nconst rawDuration = cleanStr(payload.call_duration, \"0\");\nconst callDuration = /^\\d+$/.test(rawDuration) ? rawDuration : \"0\";\nconst rawApptDt = cleanStr(payload.appointment_datetime);\nlet appointmentDatetime = null;\nif (rawApptDt) {\n  const parsed = new Date(rawApptDt);\n  if (!isNaN(parsed.getTime())) appointmentDatetime = parsed.toISOString();\n}\nconst customerName = cleanStr(payload.customer_name, \"Unknown Caller\");\nconst customerEmail = cleanStr(payload.customer_email || payload.email);\nconst servicesDiscussed = cleanStr(payload.services_discussed || payload.service_type || payload.issue_type);\nconst callSummary = cleanStr(payload.call_summary || payload.summary);\nconst callTranscript = cleanStr(payload.callTranscript || payload.call_transcript);\nconst fallbackNotes = [\n  payload.city_or_zip ? `Location: ${payload.city_or_zip}` : \"\",\n  payload.timeline ? `Timeline: ${payload.timeline}` : \"\",\n  payload.urgency ? `Urgency: ${payload.urgency}` : \"\"\n].filter(Boolean).join(\" | \");\nconst agentNotes = cleanStr(payload.agent_notes || fallbackNotes);\nconst nextSteps = cleanStr(payload.next_steps, \"Team to follow up with customer\");\nconst callOutcome = cleanStr(payload.call_outcome, isWebForm ? \"interested\" : \"completed\").toLowerCase();\nconst hasContactInfo = Boolean((customerName && customerName !== \"Unknown Caller\") || digitsOnly.length >= 7 || customerEmail);\nconst leadIdentifiedBool = isWebForm ? true : (toBool(payload.lead_identified) || hasContactInfo);\nconst appointmentScheduledBool = toBool(payload.appointment_scheduled) && Boolean(appointmentDatetime);\nconst followupNeededBool = isWebForm ? true : (toBool(payload.followup_needed) || (leadIdentifiedBool && callOutcome !== \"not_interested\"));\nconst followupType = cleanStr(payload.followup_type || payload.callback_preference, \"call_back\").toLowerCase();\nconst isQualified = leadIdentifiedBool && callOutcome !== \"not_interested\";\nlet leadStatus = \"new\";\nif (callOutcome === \"not_interested\") leadStatus = \"disqualified\";\nelse if (callOutcome === \"needs_callback\") leadStatus = \"contacted\";\nelse if (isQualified) leadStatus = \"qualified\";\nconst source = isWebForm ? \"web_fallback_form\" : cleanStr(payload.source, \"ultravox_voice_agent\");\nreturn [{\n  json: {\n    call_id: callId,\n    customer_name: customerName,\n    customer_phone: rawPhone,\n    phone_lookup_key: rawPhone || \"__NO_PHONE__\",\n    customer_email: customerEmail,\n    services_discussed: servicesDiscussed,\n    call_duration: callDuration,\n    call_summary: callSummary,\n    call_outcome: callOutcome,\n    lead_identified: leadIdentifiedBool ? \"true\" : \"false\",\n    appointment_scheduled: appointmentScheduledBool ? \"true\" : \"false\",\n    appointment_datetime: appointmentDatetime,\n    followup_needed: followupNeededBool ? \"true\" : \"false\",\n    followup_type: followupType,\n    agent_notes: agentNotes,\n    next_steps: nextSteps,\n    call_transcript: callTranscript,\n    source: source,\n    webhook_event_id: $execution.id,\n    webhook_source: \"n8n_pranit17_v2\",\n    is_lead: leadIdentifiedBool && hasContactInfo,\n    is_qualified: isQualified,\n    lead_status: leadStatus,\n    needs_followup: followupNeededBool && hasContactInfo,\n    has_appointment: appointmentScheduledBool\n  }\n}];"
+      },
+      "id": "8c35cc06-a963-459c-9848-4d038385d1c9",
+      "name": "Normalize & Enrich Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        256,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "getAll",
+        "projectRef": "tvsyzfvodinznduesodb",
+        "tableId": "call_logs",
+        "limit": 1,
+        "matchType": "allFilters",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "call_id",
+              "condition": "eq",
+              "keyValue": "={{ $json.call_id }}"
+            }
+          ]
+        }
+      },
+      "id": "ca55b4e7-73e5-43e7-a0d7-a00ec260cf44",
+      "name": "Check Duplicate Call",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        496,
+        416
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "supabaseOAuth2Api": {
+          "id": "xWpjEMNyWFxJ5pGp",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-is-new-call",
+              "leftValue": "={{ Boolean($json.id) }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "86e673cd-43b0-4e78-8dc1-9e9a724d6555",
+      "name": "Is New Call?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        736,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { success: true, duplicate: true, message: \"Call already logged - duplicate skipped\" } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "afb2f068-44cd-4ebe-8f7a-9897fa3aea36",
+      "name": "Respond Duplicate Skipped",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1008,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "projectRef": "tvsyzfvodinznduesodb",
+        "tableId": "call_logs",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "call_id",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.call_id }}"
+            },
+            {
+              "fieldId": "customer_name",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.customer_name }}"
+            },
+            {
+              "fieldId": "customer_phone",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.customer_phone }}"
+            },
+            {
+              "fieldId": "customer_email",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.customer_email }}"
+            },
+            {
+              "fieldId": "services_discussed",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.services_discussed }}"
+            },
+            {
+              "fieldId": "call_duration",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.call_duration }}"
+            },
+            {
+              "fieldId": "call_summary",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.call_summary }}"
+            },
+            {
+              "fieldId": "call_outcome",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.call_outcome }}"
+            },
+            {
+              "fieldId": "lead_identified",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.lead_identified }}"
+            },
+            {
+              "fieldId": "appointment_scheduled",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.appointment_scheduled }}"
+            },
+            {
+              "fieldId": "appointment_datetime",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.appointment_datetime }}"
+            },
+            {
+              "fieldId": "followup_needed",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.followup_needed }}"
+            },
+            {
+              "fieldId": "followup_type",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.followup_type }}"
+            },
+            {
+              "fieldId": "agent_notes",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.agent_notes }}"
+            },
+            {
+              "fieldId": "next_steps",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.next_steps }}"
+            },
+            {
+              "fieldId": "call_transcript",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.call_transcript }}"
+            },
+            {
+              "fieldId": "source",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.source }}"
+            },
+            {
+              "fieldId": "webhook_event_id",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.webhook_event_id }}"
+            },
+            {
+              "fieldId": "webhook_source",
+              "fieldValue": "={{ $(\"Normalize & Enrich Data\").item.json.webhook_source }}"
+            }
+          ]
+        }
+      },
+      "id": "1068936f-2988-41fc-aa36-6ff98b253fdd",
+      "name": "Insert Call Log",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        1008,
+        368
+      ],
+      "credentials": {
+        "supabaseOAuth2Api": {
+          "id": "xWpjEMNyWFxJ5pGp",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { success: true, message: \"Stored successfully\", call_log_id: $json.id } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "d567a224-b00d-429e-b979-747d7e9d7ce4",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1280,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-is-lead",
+              "leftValue": "={{ Boolean($('Normalize & Enrich Data').item.json.is_lead) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "96b32890-5980-492f-8236-32ca04913c84",
+      "name": "If Lead",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "getAll",
+        "projectRef": "tvsyzfvodinznduesodb",
+        "tableId": "leads",
+        "limit": 1,
+        "matchType": "allFilters",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "customer_phone",
+              "condition": "eq",
+              "keyValue": "={{ $('Normalize & Enrich Data').item.json.phone_lookup_key }}"
+            }
+          ]
+        }
+      },
+      "id": "b0e27f65-83c4-4b0c-917b-86994164b935",
+      "name": "Find Existing Lead",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        1536,
+        336
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "supabaseOAuth2Api": {
+          "id": "xWpjEMNyWFxJ5pGp",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-lead-exists",
+              "leftValue": "={{ Boolean($json.id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ce5e7662-9d4f-4434-80d0-d7f906c781dd",
+      "name": "Lead Exists?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1776,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "update",
+        "projectRef": "tvsyzfvodinznduesodb",
+        "tableId": "leads",
+        "matchType": "allFilters",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "id",
+              "condition": "eq",
+              "keyValue": "={{ $('Find Existing Lead').item.json.id }}"
+            }
+          ]
+        },
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "call_log_id",
+              "fieldValue": "={{ $('Insert Call Log').item.json.id }}"
+            },
+            {
+              "fieldId": "customer_name",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_name }}"
+            },
+            {
+              "fieldId": "customer_email",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_email }}"
+            },
+            {
+              "fieldId": "services_interested",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.services_discussed }}"
+            },
+            {
+              "fieldId": "call_outcome",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.call_outcome }}"
+            },
+            {
+              "fieldId": "followup_type",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.followup_type }}"
+            },
+            {
+              "fieldId": "appointment_datetime",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.appointment_datetime }}"
+            },
+            {
+              "fieldId": "agent_notes",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.agent_notes }}"
+            },
+            {
+              "fieldId": "next_steps",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.next_steps }}"
+            },
+            {
+              "fieldId": "qualified",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.is_qualified }}"
+            },
+            {
+              "fieldId": "status",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.lead_status }}"
+            }
+          ]
+        }
+      },
+      "id": "51b7f6e2-00fe-43ed-993c-cb4d8563c8ae",
+      "name": "Update Existing Lead",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        2048,
+        240
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "supabaseOAuth2Api": {
+          "id": "xWpjEMNyWFxJ5pGp",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "projectRef": "tvsyzfvodinznduesodb",
+        "tableId": "leads",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "call_log_id",
+              "fieldValue": "={{ $('Insert Call Log').item.json.id }}"
+            },
+            {
+              "fieldId": "customer_name",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_name }}"
+            },
+            {
+              "fieldId": "customer_phone",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_phone }}"
+            },
+            {
+              "fieldId": "customer_email",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_email }}"
+            },
+            {
+              "fieldId": "services_interested",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.services_discussed }}"
+            },
+            {
+              "fieldId": "call_outcome",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.call_outcome }}"
+            },
+            {
+              "fieldId": "followup_type",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.followup_type }}"
+            },
+            {
+              "fieldId": "appointment_datetime",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.appointment_datetime }}"
+            },
+            {
+              "fieldId": "agent_notes",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.agent_notes }}"
+            },
+            {
+              "fieldId": "next_steps",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.next_steps }}"
+            },
+            {
+              "fieldId": "qualified",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.is_qualified }}"
+            },
+            {
+              "fieldId": "status",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.lead_status }}"
+            }
+          ]
+        }
+      },
+      "id": "4a8a522e-22c7-4b43-ac56-f72ffc2cbf3e",
+      "name": "Insert New Lead",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        2048,
+        448
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "supabaseOAuth2Api": {
+          "id": "xWpjEMNyWFxJ5pGp",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-needs-followup",
+              "leftValue": "={{ Boolean($('Normalize & Enrich Data').item.json.needs_followup) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "46e7df30-e6a1-41d3-b722-5b22fc20860c",
+      "name": "If Followup Needed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "projectRef": "tvsyzfvodinznduesodb",
+        "tableId": "followups",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "call_log_id",
+              "fieldValue": "={{ $('Insert Call Log').item.json.id }}"
+            },
+            {
+              "fieldId": "customer_name",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_name }}"
+            },
+            {
+              "fieldId": "customer_phone",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_phone }}"
+            },
+            {
+              "fieldId": "customer_email",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_email }}"
+            },
+            {
+              "fieldId": "followup_type",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.followup_type }}"
+            },
+            {
+              "fieldId": "next_steps",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.next_steps }}"
+            },
+            {
+              "fieldId": "agent_notes",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.agent_notes }}"
+            },
+            {
+              "fieldId": "status",
+              "fieldValue": "pending"
+            }
+          ]
+        }
+      },
+      "id": "51f55f71-7a21-49db-a25e-d90e1d1fc581",
+      "name": "Insert Followup",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        1536,
+        560
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "supabaseOAuth2Api": {
+          "id": "xWpjEMNyWFxJ5pGp",
+          "name": "Supabase account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-has-appt",
+              "leftValue": "={{ Boolean($('Normalize & Enrich Data').item.json.has_appointment) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "06773dd4-151b-4c84-838e-27ba9eec8ac0",
+      "name": "If Appointment Scheduled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        768
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "projectRef": "tvsyzfvodinznduesodb",
+        "tableId": "appointments",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "call_log_id",
+              "fieldValue": "={{ $('Insert Call Log').item.json.id }}"
+            },
+            {
+              "fieldId": "customer_name",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_name }}"
+            },
+            {
+              "fieldId": "customer_phone",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_phone }}"
+            },
+            {
+              "fieldId": "customer_email",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.customer_email }}"
+            },
+            {
+              "fieldId": "appointment_datetime",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.appointment_datetime }}"
+            },
+            {
+              "fieldId": "services_discussed",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.services_discussed }}"
+            },
+            {
+              "fieldId": "agent_notes",
+              "fieldValue": "={{ $('Normalize & Enrich Data').item.json.agent_notes }}"
+            },
+            {
+              "fieldId": "status",
+              "fieldValue": "upcoming"
+            }
+          ]
+        }
+      },
+      "id": "1003d5dd-cb87-40a3-a280-012d20632d78",
+      "name": "Insert Appointment",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        1536,
+        768
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "supabaseOAuth2Api": {
+          "id": "xWpjEMNyWFxJ5pGp",
+          "name": "Supabase account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Enrich Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Enrich Data": {
+      "main": [
+        [
+          {
+            "node": "Check Duplicate Call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Duplicate Call": {
+      "main": [
+        [
+          {
+            "node": "Is New Call?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is New Call?": {
+      "main": [
+        [
+          {
+            "node": "Insert Call Log",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Duplicate Skipped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Call Log": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "If Lead",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "If Followup Needed",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "If Appointment Scheduled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Lead": {
+      "main": [
+        [
+          {
+            "node": "Find Existing Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Existing Lead": {
+      "main": [
+        [
+          {
+            "node": "Lead Exists?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lead Exists?": {
+      "main": [
+        [
+          {
+            "node": "Update Existing Lead",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Insert New Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Followup Needed": {
+      "main": [
+        [
+          {
+            "node": "Insert Followup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Appointment Scheduled": {
+      "main": [
+        [
+          {
+            "node": "Insert Appointment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": true
+  },
+  "pinData": {},
+  "active": true,
+  "versionId": "cffacaf5-ed57-4d01-a522-e8ac738afb87",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "aiBuilderAssisted": true,
+    "builderVariant": "mcp"
+  },
+  "id": "lIfdi87VeTJZiZ4C"
+}
